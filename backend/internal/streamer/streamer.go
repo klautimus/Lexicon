@@ -1,13 +1,18 @@
 package streamer
 
 import (
+	"bytes"
+	"context"
 	"database/sql"
+	"io"
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 )
@@ -18,7 +23,9 @@ var allowedMIMETypes = map[string]bool{
 	"audio/mpeg":       true,
 	"audio/mp3":        true,
 	"audio/flac":       true,
+	"audio/x-flac":     true,
 	"audio/ogg":        true,
+	"audio/x-ogg":      true,
 	"audio/opus":       true,
 	"audio/aac":        true,
 	"audio/mp4":        true,
@@ -42,18 +49,23 @@ func isValidMIME(mime string) bool {
 }
 
 type Streamer struct {
-	db     *sql.DB
-	roots  []string
+	db        *sql.DB
+	roots     []string
+	ffmpegBin string // path to ffmpeg binary for on-the-fly transcoding (empty = disabled)
 }
 
 func New(db *sql.DB, mediaRoots string) *Streamer {
+	return NewWithFFmpeg(db, mediaRoots, "")
+}
+
+func NewWithFFmpeg(db *sql.DB, mediaRoots, ffmpegBin string) *Streamer {
 	var roots []string
 	for _, r := range strings.Split(mediaRoots, ";") {
 		if r = strings.TrimSpace(r); r != "" {
 			roots = append(roots, filepath.Clean(r))
 		}
 	}
-	return &Streamer{db: db, roots: roots}
+	return &Streamer{db: db, roots: roots, ffmpegBin: ffmpegBin}
 }
 
 func (s *Streamer) Mount(r chi.Router) {
@@ -105,13 +117,19 @@ func (s *Streamer) stream(w http.ResponseWriter, r *http.Request) {
 		path = resolved
 	}
 
+	// Handle on-the-fly transcoding (e.g., ?format=mp3 for Safari/iOS FLAC/OGG fallback)
+	if r.URL.Query().Get("format") != "" && s.ffmpegBin != "" {
+		s.transcode(w, r, id, path, r.URL.Query().Get("format"))
+		return
+	}
+
 	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			log.Printf("[stream] stream track %d: file not found: %s", id, path)
 			http.Error(w, "file not found", 404)
 		} else {
-			log.Printf("[stream] stream track %d: open %s: %v", id, path)
+			log.Printf("[stream] stream track %d: open %s: %v", id, path, err)
 			http.Error(w, "open", 500)
 		}
 		return
@@ -119,7 +137,7 @@ func (s *Streamer) stream(w http.ResponseWriter, r *http.Request) {
 	defer f.Close()
 	stat, err := f.Stat()
 	if err != nil {
-		log.Printf("[stream] stream track %d: stat %s: %v", id, path)
+		log.Printf("[stream] stream track %d: stat %s: %v", id, path, err)
 		http.Error(w, "stat", 500)
 		return
 	}
@@ -131,4 +149,80 @@ func (s *Streamer) stream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Accept-Ranges", "bytes")
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	http.ServeContent(w, r, stat.Name(), stat.ModTime(), f)
+}
+
+// transcode runs ffmpeg to convert the audio file on-the-fly and streams the
+// output to the client. This enables Safari/iOS playback of formats that those
+// browsers don't support natively (FLAC, OGG) by transcoding to MP3.
+func (s *Streamer) transcode(w http.ResponseWriter, r *http.Request, id int64, inputPath, format string) {
+	var outCodec, outFormat, contentType string
+	switch format {
+	case "mp3":
+		outCodec = "libmp3lame"
+		outFormat = "mp3"
+		contentType = "audio/mpeg"
+	case "ogg":
+		outCodec = "libvorbis"
+		outFormat = "ogg"
+		contentType = "audio/ogg"
+	case "aac", "m4a":
+		outCodec = "aac"
+		outFormat = "adts"
+		contentType = "audio/aac"
+	default:
+		log.Printf("[stream] track %d: unsupported transcode format %q", id, format)
+		http.Error(w, `{"error":"unsupported format"}`, http.StatusBadRequest)
+		return
+	}
+
+	// Use configured ffmpeg binary, or fall back to PATH
+	ffmpegBin := s.ffmpegBin
+	if ffmpegBin == "" {
+		ffmpegBin = "ffmpeg"
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, ffmpegBin,
+		"-i", inputPath,
+		"-f", outFormat,
+		"-acodec", outCodec,
+		"-ab", "320k",
+		"-",
+	)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		log.Printf("[stream] track %d: stdout pipe: %v", id, err)
+		http.Error(w, "transcode error", 500)
+		return
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+
+	if err := cmd.Start(); err != nil {
+		log.Printf("[stream] track %d: start ffmpeg: %v", id, err)
+		http.Error(w, "transcode error", 500)
+		return
+	}
+
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Range, Accept-Encoding")
+	w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range")
+	w.Header().Set("Content-Type", contentType)
+	// Transcoded output is a live stream — no Content-Length, no byte-range support.
+	// The browser must handle this as a progressive download.
+	w.Header().Set("Cache-Control", "no-cache")
+
+	// Stream ffmpeg stdout to the HTTP response
+	written, err := io.Copy(w, stdout)
+	if err != nil {
+		log.Printf("[stream] track %d: copy %d bytes: %v", id, written, err)
+	}
+
+	// Wait for ffmpeg to finish and log any errors
+	if err := cmd.Wait(); err != nil {
+		log.Printf("[stream] track %d: ffmpeg stderr: %s", id, stderr.String())
+	}
 }
