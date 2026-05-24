@@ -6,7 +6,9 @@ package playerws
 import (
 	"encoding/json"
 	"log"
+	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,7 +17,39 @@ import (
 
 var upgrader = websocket.Upgrader{
 	CheckOrigin: func(r *http.Request) bool {
-		return true // CORS already handled by chi middleware
+		origin := r.Header.Get("Origin")
+		if origin == "" {
+			return true // non-browser clients (curl, etc.)
+		}
+		// Allow the public domain
+		if strings.HasPrefix(origin, "https://lexicon.kevlarscreations.com") || strings.HasPrefix(origin, "http://lexicon.kevlarscreations.com") {
+			return true
+		}
+		// Strip scheme for parsing
+		host := origin
+		if i := strings.Index(host, "://"); i >= 0 {
+			host = host[i+3:]
+		}
+		// Strip port
+		if i := strings.LastIndex(host, ":"); i >= 0 {
+			host = host[:i]
+		}
+		// Allow ngrok and other tunnel origins
+		if strings.Contains(host, ".ngrok-free.app") || strings.Contains(host, ".ngrok.io") ||
+			strings.Contains(host, ".tailscale.net") || strings.Contains(host, ".ts.net") ||
+			strings.Contains(host, ".serveo.net") || strings.Contains(host, ".localhost.run") {
+			return true
+		}
+		// Always allow localhost/loopback
+		if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+			return true
+		}
+		// Check private IP ranges
+		ip := net.ParseIP(host)
+		if ip == nil {
+			return false
+		}
+		return ip.IsLoopback() || ip.IsPrivate()
 	},
 	ReadBufferSize:  1024,
 	WriteBufferSize: 1024,
@@ -37,6 +71,7 @@ const (
 	MsgPromoted  = "promoted"
 	MsgDemoted   = "demoted"
 	MsgError     = "error"
+	MsgGetDevices = "get_devices"
 )
 
 type Message struct {
@@ -104,11 +139,19 @@ func (h *Hub) Run() {
 
 		case client := <-h.register:
 			h.mu.Lock()
-			// If a new player registers, demote the old one
+			// If a new player registers and there's already a player,
+			// demote the NEW client (not the existing one) and notify it.
+			// The first player to connect keeps its role.
 			if client.role == "player" {
-				for id, c := range h.clients {
-					if c.role == "player" && id != client.deviceID {
-						c.role = "controller"
+				for _, c := range h.clients {
+					if c.role == "player" {
+						client.role = "controller"
+						demotedMsg, _ := json.Marshal(Message{Type: MsgDemoted})
+						select {
+						case client.send <- demotedMsg:
+						default:
+						}
+						break
 					}
 				}
 			}
@@ -148,6 +191,8 @@ func (h *Hub) Run() {
 
 func (h *Hub) broadcastDevices() {
 	h.mu.RLock()
+	defer h.mu.RUnlock()
+
 	devices := make([]map[string]interface{}, 0, len(h.clients))
 	for id, c := range h.clients {
 		active := c.role == "player"
@@ -159,23 +204,47 @@ func (h *Hub) broadcastDevices() {
 			"active": active,
 		})
 	}
-	h.mu.RUnlock()
 
 	data, err := json.Marshal(Message{Type: MsgDevices, Devices: mustJSON(devices)})
 	if err != nil {
 		return
 	}
 
-	h.mu.RLock()
 	for _, client := range h.clients {
 		select {
 		case client.send <- data:
 		default:
 		}
 	}
-	h.mu.RUnlock()
 }
 
+// sendDeviceList sends the current device list to a specific client.
+func (h *Hub) sendDeviceList(target *Client) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	devices := make([]map[string]interface{}, 0, len(h.clients))
+	for id, c := range h.clients {
+		active := c.role == "player"
+		devType := c.role
+		devices = append(devices, map[string]interface{}{
+			"id":     id,
+			"name":   c.name,
+			"type":   devType,
+			"active": active,
+		})
+	}
+
+	data, err := json.Marshal(Message{Type: MsgDevices, Devices: mustJSON(devices)})
+	if err != nil {
+		return
+	}
+
+	select {
+	case target.send <- data:
+	default:
+	}
+}
 // handleTransfer reassigns the player role from the current player to the target device.
 // The requesting client must be the current player (or any controller if no player exists).
 // queue, currentTrack, and position carry the full playback state from the initiator
@@ -345,19 +414,35 @@ func (c *Client) readPump() {
 		}
 
 		// Only controllers can send commands; players send state updates
-		if c.role == "controller" {
+		if msg.Type == MsgGetDevices {
+			// Send the current device list to the requesting client
+			c.hub.sendDeviceList(c)
+		} else if c.role == "controller" {
 			// Forward command to the player
 			c.hub.mu.RLock()
+			var playerFound bool
 			for _, player := range c.hub.clients {
 				if player.role == "player" {
 					select {
 					case player.send <- data:
 					default:
 					}
+					playerFound = true
 					break
 				}
 			}
 			c.hub.mu.RUnlock()
+
+			if !playerFound {
+				errMsg, _ := json.Marshal(Message{
+					Type:  MsgError,
+					Track: mustJSON(map[string]string{"message": "no player connected"}),
+				})
+				select {
+				case c.send <- errMsg:
+				default:
+				}
+			}
 		} else if c.role == "player" && msg.Type == MsgState {
 			// Player broadcasting state — forward to all controllers
 			c.hub.broadcast <- data
