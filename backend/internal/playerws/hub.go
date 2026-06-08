@@ -140,7 +140,7 @@ func (h *Hub) Run() {
 		case client := <-h.register:
 			h.mu.Lock()
 			// If a new player registers and there's already a player,
-			// demote the NEW client (not the existing one) and notify it.
+			// demote the NEW client (not the existing one) and notify both.
 			// The first player to connect keeps its role.
 			if client.role == "player" {
 				for _, c := range h.clients {
@@ -151,9 +151,28 @@ func (h *Hub) Run() {
 						case client.send <- demotedMsg:
 						default:
 						}
+						// WS-002: Notify existing player that a claim was attempted
+						claimMsg, _ := json.Marshal(Message{
+							Type:   "claim_attempt",
+							Device: client.deviceID,
+							Track: mustJSON(map[string]string{
+								"name": client.name,
+							}),
+						})
+						select {
+						case c.send <- claimMsg:
+						default:
+						}
 						break
 					}
 				}
+			}
+			// WS-003: If a client with this deviceID already exists, clean it up
+			// before overwriting to prevent goroutine leaks and zombie connections.
+			if old, exists := h.clients[client.deviceID]; exists {
+				log.Printf("[playerws] WARN: deviceID collision %s — replacing old client (role=%s, name=%s)", client.deviceID, old.role, old.name)
+				delete(h.clients, client.deviceID)
+				close(old.send)
 			}
 			h.clients[client.deviceID] = client
 			h.mu.Unlock()
@@ -162,9 +181,15 @@ func (h *Hub) Run() {
 
 		case cm := <-h.unregister:
 			h.mu.Lock()
-			if _, ok := h.clients[cm.client.deviceID]; ok {
+			if c, ok := h.clients[cm.client.deviceID]; ok {
 				delete(h.clients, cm.client.deviceID)
-				close(cm.client.send)
+				close(c.send)
+				// WS-006: Clear lastState when player disconnects to prevent
+				// stale state from being promoted to a new player on transfer.
+				if c.role == "player" {
+					h.lastState = nil
+					log.Printf("[playerws] player disconnected — lastState cleared")
+				}
 			}
 			h.mu.Unlock()
 			log.Printf("[playerws] device unregistered: %s", cm.client.deviceID)
