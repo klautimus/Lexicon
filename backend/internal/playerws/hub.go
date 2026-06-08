@@ -99,6 +99,16 @@ type Client struct {
 	deviceID string
 	role     string // "player" or "controller"
 	name     string
+	dropped  int64 // count of messages dropped due to full send buffer
+}
+
+// noteDropped increments the dropped-message counter and logs a warning
+// at thresholds: every 64 drops (power-of-2) to avoid log spam.
+func (c *Client) noteDropped(reason string) {
+	c.dropped++
+	if c.dropped&(c.dropped-1) == 0 {
+		log.Printf("[playerws] WARN: %s — %d messages dropped for %s (%s, %s)", reason, c.dropped, c.deviceID, c.role, c.name)
+	}
 }
 
 type Hub struct {
@@ -181,7 +191,7 @@ func (h *Hub) Run() {
 				select {
 				case client.send <- message:
 				default:
-					// Client's send buffer is full, skip
+					client.noteDropped("broadcast")
 				}
 			}
 			h.mu.RUnlock()
@@ -214,6 +224,7 @@ func (h *Hub) broadcastDevices() {
 		select {
 		case client.send <- data:
 		default:
+			client.noteDropped("devices broadcast")
 		}
 	}
 }
@@ -243,6 +254,7 @@ func (h *Hub) sendDeviceList(target *Client) {
 	select {
 	case target.send <- data:
 	default:
+		target.noteDropped("device list")
 	}
 }
 // handleTransfer reassigns the player role from the current player to the target device.
