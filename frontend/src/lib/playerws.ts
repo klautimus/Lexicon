@@ -29,7 +29,7 @@ export interface DeviceList {
   list: Array<{
     id: string;
     name: string;
-    type: string;
+    type: "player" | "controller" | "spotify";
     active: boolean;
   }>;
 }
@@ -48,7 +48,16 @@ export interface DemotedMessage {
   type: "demoted";
 }
 
+export interface ErrorMessage {
+  type: "error";
+  track?: {
+    code?: string;
+    message?: string;
+  };
+}
+
 type MessageHandler = (msg: PlayerState | DeviceList) => void;
+type ErrorHandler = (msg: ErrorMessage) => void;
 
 const WS_RETRY_DELAY = 3000;
 const WS_MAX_RETRIES = 10;
@@ -66,21 +75,28 @@ export class PlayerWebSocket {
   private promotedHandlers: ((msg: PromotedMessage) => void)[] = [];
   private demotedHandlers: (() => void)[] = [];
   private transferHandlers: ((msg: any) => void)[] = [];
+  private errorHandlers: ErrorHandler[] = [];
   private intentionalClose = false;
+  private connectionID = 0;
+  private lastDeviceList: DeviceList | null = null;
 
-  constructor() {
+  constructor(role?: "player" | "controller") {
     this.deviceID = localStorage.getItem("playerDeviceID") || this.generateID();
     localStorage.setItem("playerDeviceID", this.deviceID);
 
-    // First device to connect becomes the player
-    const isFirst = !sessionStorage.getItem("playerActive");
-    this.role = isFirst ? "player" : "controller";
-    if (isFirst) sessionStorage.setItem("playerActive", "1");
+    // Default to controller; caller can override to "player" before connect().
+    this.role = role || "controller";
 
     this.name = this.detectName();
 
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    this.url = `${proto}//${location.host}/api/ws/player?deviceID=${this.deviceID}&role=${this.role}&name=${encodeURIComponent(this.name)}`;
+    const token = localStorage.getItem("lexicon_session");
+    let wsUrl = `${proto}//${location.host}/api/ws/player?deviceID=${this.deviceID}&role=${this.role}&name=${encodeURIComponent(this.name)}`;
+    if (token) {
+      wsUrl += `&token=${encodeURIComponent(token)}`;
+    }
+    this.url = wsUrl;
+    this.setupVisibilityHandler();
   }
 
   private generateID(): string {
@@ -99,18 +115,22 @@ export class PlayerWebSocket {
 
   connect(): void {
     this.intentionalClose = false;
+    const connID = ++this.connectionID;
     try {
       this.ws = new WebSocket(this.url);
       this.ws.onopen = () => {
+        if (connID !== this.connectionID) return; // stale connection
         console.log("[playerws] connected as", this.role);
         this.retries = 0;
       };
       this.ws.onmessage = (ev) => {
+        if (connID !== this.connectionID) return; // stale connection
         try {
           const msg = JSON.parse(ev.data);
           if (msg.type === "state") {
             this.stateHandlers.forEach((h) => h(msg));
           } else if (msg.type === "devices") {
+            this.lastDeviceList = msg;
             this.deviceHandlers.forEach((h) => h(msg));
           } else if (msg.type === "promoted") {
             this.promotedHandlers.forEach((h) => h(msg));
@@ -118,6 +138,8 @@ export class PlayerWebSocket {
             this.demotedHandlers.forEach((h) => h());
           } else if (msg.type === "transfer") {
             this.transferHandlers.forEach((h) => h(msg));
+          } else if (msg.type === "error") {
+            this.errorHandlers.forEach((h) => h(msg));
           }
           this.handlers.forEach((h) => h(msg));
         } catch {
@@ -125,6 +147,7 @@ export class PlayerWebSocket {
         }
       };
       this.ws.onclose = () => {
+        if (connID !== this.connectionID) return; // stale, don't retry
         if (!this.intentionalClose && this.retries < WS_MAX_RETRIES) {
           this.retries++;
           setTimeout(() => this.connect(), WS_RETRY_DELAY);
@@ -136,6 +159,23 @@ export class PlayerWebSocket {
     } catch {
       /* WebSocket not available */
     }
+  }
+
+  /**
+   * Handle visibility change — reconnect when the page becomes visible again.
+   * Mobile browsers often terminate background WebSocket connections; this
+   * ensures we re-establish the connection when the user returns.
+   */
+  private setupVisibilityHandler(): void {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        // If the connection is dead or was never established, reconnect
+        if (!this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING) {
+          this.retries = 0;
+          this.connect();
+        }
+      }
+    });
   }
 
   disconnect(): void {
@@ -184,20 +224,48 @@ export class PlayerWebSocket {
     this.stateHandlers.push(handler);
   }
 
+  offState(handler: MessageHandler): void {
+    this.stateHandlers = this.stateHandlers.filter((h) => h !== handler);
+  }
+
   onDevices(handler: MessageHandler): void {
     this.deviceHandlers.push(handler);
+  }
+
+  offDevices(handler: MessageHandler): void {
+    this.deviceHandlers = this.deviceHandlers.filter((h) => h !== handler);
   }
 
   onPromoted(handler: (msg: PromotedMessage) => void): void {
     this.promotedHandlers.push(handler);
   }
 
+  offPromoted(handler: (msg: PromotedMessage) => void): void {
+    this.promotedHandlers = this.promotedHandlers.filter((h) => h !== handler);
+  }
+
   onDemoted(handler: () => void): void {
     this.demotedHandlers.push(handler);
   }
 
+  offDemoted(handler: () => void): void {
+    this.demotedHandlers = this.demotedHandlers.filter((h) => h !== handler);
+  }
+
   onTransfer(handler: (msg: any) => void): void {
     this.transferHandlers.push(handler);
+  }
+
+  offTransfer(handler: (msg: any) => void): void {
+    this.transferHandlers = this.transferHandlers.filter((h) => h !== handler);
+  }
+
+  onError(handler: ErrorHandler): void {
+    this.errorHandlers.push(handler);
+  }
+
+  offError(handler: ErrorHandler): void {
+    this.errorHandlers = this.errorHandlers.filter((h) => h !== handler);
   }
 
   getDeviceID(): string {
@@ -208,8 +276,28 @@ export class PlayerWebSocket {
     return this.role;
   }
 
+  setRole(role: "player" | "controller"): void {
+    this.role = role;
+    // Rebuild the URL with the new role so the next connect() uses the right role
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const token = localStorage.getItem("lexicon_session");
+    let wsUrl = `${proto}//${location.host}/api/ws/player?deviceID=${this.deviceID}&role=${this.role}&name=${encodeURIComponent(this.name)}`;
+    if (token) {
+      wsUrl += `&token=${encodeURIComponent(token)}`;
+    }
+    this.url = wsUrl;
+  }
+
   isPlayer(): boolean {
     return this.role === "player";
+  }
+
+  getLastDeviceList(): DeviceList | null {
+    return this.lastDeviceList;
+  }
+
+  requestDevices(): void {
+    this.send({ type: "get_devices" });
   }
 }
 
