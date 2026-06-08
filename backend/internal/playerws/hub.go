@@ -259,12 +259,16 @@ func (h *Hub) handleTransfer(source *Client, targetID string, queue json.RawMess
 	if !ok {
 		h.mu.Unlock()
 		errMsg, _ := json.Marshal(Message{
-			Type:  MsgError,
-			Track: mustJSON(map[string]string{"message": "target device not found"}),
+			Type: MsgError,
+			Track: mustJSON(map[string]string{
+				"code":    "target_not_found",
+				"message": "target device not found",
+			}),
 		})
 		select {
 		case source.send <- errMsg:
 		default:
+			log.Printf("[playerws] WARN: failed to send target_not_found error to %s (send buffer full)", source.deviceID)
 		}
 		return
 	}
@@ -413,11 +417,53 @@ func (c *Client) readPump() {
 			continue
 		}
 
-		// Only controllers can send commands; players send state updates
-		if msg.Type == MsgGetDevices {
-			// Send the current device list to the requesting client
+		// Validate message type before role-based routing.
+		// Known types with no server handler (register) and unknown types
+		// receive explicit errors instead of a misleading "no player connected".
+		switch msg.Type {
+		case MsgGetDevices:
 			c.hub.sendDeviceList(c)
-		} else if c.role == "controller" {
+			continue
+		case MsgTransfer:
+			// handled above
+			continue
+		case MsgPlay, MsgPause, MsgResume, MsgNext, MsgPrev, MsgSeek, MsgSetQueue, MsgState:
+			// Known message types — proceed to role routing below
+		case MsgRegister:
+			// Server does not handle register; return explicit error
+			errMsg, _ := json.Marshal(Message{
+				Type: MsgError,
+				Track: mustJSON(map[string]string{
+					"code":    "server_rejected",
+					"message": "register not supported by server",
+				}),
+			})
+			select {
+			case c.send <- errMsg:
+			default:
+				log.Printf("[playerws] WARN: failed to send server_rejected error to %s (send buffer full)", c.deviceID)
+			}
+			continue
+		default:
+			// Unknown message type
+			log.Printf("[playerws] WARN: unknown message type '%s' from %s", msg.Type, c.deviceID)
+			errMsg, _ := json.Marshal(Message{
+				Type: MsgError,
+				Track: mustJSON(map[string]string{
+					"code":    "unknown_type",
+					"message": "unknown message type: " + msg.Type,
+				}),
+			})
+			select {
+			case c.send <- errMsg:
+			default:
+				log.Printf("[playerws] WARN: failed to send unknown_type error to %s (send buffer full)", c.deviceID)
+			}
+			continue
+		}
+
+		// Role-based routing for known message types.
+		if c.role == "controller" {
 			// Forward command to the player
 			c.hub.mu.RLock()
 			var playerFound bool
@@ -435,17 +481,36 @@ func (c *Client) readPump() {
 
 			if !playerFound {
 				errMsg, _ := json.Marshal(Message{
-					Type:  MsgError,
-					Track: mustJSON(map[string]string{"message": "no player connected"}),
+					Type: MsgError,
+					Track: mustJSON(map[string]string{
+						"code":    "no_player",
+						"message": "no player connected",
+					}),
 				})
 				select {
 				case c.send <- errMsg:
 				default:
+					log.Printf("[playerws] WARN: failed to send no_player error to %s (send buffer full)", c.deviceID)
 				}
 			}
 		} else if c.role == "player" && msg.Type == MsgState {
 			// Player broadcasting state — forward to all controllers
 			c.hub.broadcast <- data
+		} else {
+			// Non-state message from player, or any message from unknown role
+			log.Printf("[playerws] WARN: invalid message: role=%s type=%s from %s", c.role, msg.Type, c.deviceID)
+			errMsg, _ := json.Marshal(Message{
+				Type: MsgError,
+				Track: mustJSON(map[string]string{
+					"code":    "invalid_role",
+					"message": "role '" + c.role + "' cannot send type '" + msg.Type + "'",
+				}),
+			})
+			select {
+			case c.send <- errMsg:
+			default:
+				log.Printf("[playerws] WARN: failed to send invalid_role error to %s (send buffer full)", c.deviceID)
+			}
 		}
 	}
 }
